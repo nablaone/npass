@@ -4,13 +4,12 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
-	"io/ioutil"
 	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 
 	"github.com/fatih/color"
-	"golang.org/x/crypto/openpgp"
 )
 
 // Password keeps login, password and other
@@ -49,46 +48,33 @@ func New(fileName, password string) *Database {
 	return database
 }
 
-// Load reads a file.
-func (d *Database) Load() (err error) {
+// Load reads a file. Both the current (v2) format and the legacy
+// OpenPGP format are accepted; Save always writes v2.
+func (d *Database) Load() error {
 
-	f, err := os.Open(d.FileName)
-	defer f.Close()
-
+	data, err := os.ReadFile(d.FileName)
 	if os.IsNotExist(err) {
 		return err
 	}
-
 	if err != nil {
 		return fmt.Errorf("couldn't open db file %s: %s", d.FileName, err)
 	}
 
-	// FIXME that's weird solution
-
-	var tries int
-	promptFunction := func(keys []openpgp.Key, symmetric bool) ([]byte, error) {
-		if tries > 0 {
-			return nil, fmt.Errorf("invalid password")
+	var plaintext []byte
+	if isV2(data) {
+		plaintext, err = decryptV2(data, d.Password)
+	} else {
+		plaintext, err = decryptLegacy(data, d.Password)
+		if err == nil {
+			fmt.Println("Database uses the legacy format; it will be upgraded on the next save.")
 		}
-
-		tries++
-		return []byte(d.Password), nil
 	}
-
-	md, err := openpgp.ReadMessage(f, nil, promptFunction, nil)
-
 	if err != nil {
-		return fmt.Errorf("decryption failed: %s ", err)
-	}
-
-	bytes, err := ioutil.ReadAll(md.UnverifiedBody)
-
-	if err != nil {
-		return fmt.Errorf("reading decrypted message: %s", err)
+		return fmt.Errorf("decryption failed: %s", err)
 	}
 
 	fmt.Printf("Loading %s\n", d.FileName)
-	err = json.Unmarshal(bytes, &d.Entries)
+	err = json.Unmarshal(plaintext, &d.Entries)
 	if err != nil {
 		return fmt.Errorf("unmarshalling failed: %s", err)
 	}
@@ -97,7 +83,9 @@ func (d *Database) Load() (err error) {
 	return nil
 }
 
-// Save stores database into a file.
+// Save stores database into a file, always in the v2 format. It writes
+// to a temporary file first and renames it, so a failed save never
+// destroys the existing database.
 func (d *Database) Save() error {
 
 	blob, err := json.MarshalIndent(&d.Entries, "", "    ")
@@ -105,26 +93,35 @@ func (d *Database) Save() error {
 		return fmt.Errorf("marshalling failed: %s", err)
 	}
 
-	f, err := os.Create(d.FileName)
-	defer f.Close()
-
-	if err != nil {
-		return fmt.Errorf("creating '%s' failed: %s", d.FileName, err)
-	}
-
-	writer, err := openpgp.SymmetricallyEncrypt(f, []byte(d.Password), nil, nil)
-
+	ciphertext, err := encryptV2(blob, d.Password)
 	if err != nil {
 		return fmt.Errorf("encryption failed: %s", err)
 	}
 
-	_, err = writer.Write(blob)
+	dir, base := filepath.Split(d.FileName)
+	if dir == "" {
+		dir = "."
+	}
+	tmp, err := os.CreateTemp(dir, "."+base+".tmp-*")
+	if err != nil {
+		return fmt.Errorf("creating temporary file for '%s' failed: %s", d.FileName, err)
+	}
+	tmpName := tmp.Name()
+	defer os.Remove(tmpName) // no-op after a successful rename
 
+	if _, err = tmp.Write(ciphertext); err == nil {
+		err = tmp.Sync()
+	}
+	if cerr := tmp.Close(); err == nil {
+		err = cerr
+	}
 	if err != nil {
 		return fmt.Errorf("writing %s failed: %s", d.FileName, err)
 	}
 
-	writer.Close()
+	if err := os.Rename(tmpName, d.FileName); err != nil {
+		return fmt.Errorf("replacing %s failed: %s", d.FileName, err)
+	}
 
 	fmt.Printf("Saved %s\n", d.FileName)
 	return nil
